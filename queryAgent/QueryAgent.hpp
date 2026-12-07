@@ -27,6 +27,11 @@ public:
     // start of every batch). Agents without instrumentation ignore it.
     virtual void SetBatchTrace(QueryBatchTrace *Trace) {(void)Trace;}
 
+    // M2a flat-routing mode (0=legacy, 1=flat O(1) buffers, 2=flat+verify). Agents without buffer managers ignore it.
+    virtual void SetFlatRoutingMode(int Mode) {(void)Mode;}
+
+    virtual int GetFlatRoutingMode() const {return 0;}
+
 protected:
     MPI_Comm comm;
     int rank, size;

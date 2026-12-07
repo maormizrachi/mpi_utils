@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <mpi.h>
@@ -70,6 +71,15 @@ public:
     inline std::vector<std::vector<size_t>> &getRecvData() override{return this->recvData;};
     inline std::vector<int> &getRecvProc() override{return this->recvProcessorsRanks;};
     inline void SetBatchTrace(QueryBatchTrace *Trace) override{this->BatchTrace = Trace;};
+    inline void SetFlatRoutingMode(int Mode) override
+    {
+        if(Mode < 0 || Mode > 2)
+        {
+            throw std::invalid_argument("BuffersManagerQueryAgent::SetFlatRoutingMode: mode must be 0, 1, or 2");
+        }
+        this->flatRoutingMode_ = Mode;
+    }
+    inline int GetFlatRoutingMode() const override{return this->flatRoutingMode_;};
 
 private:
    struct _answerInfo : public Serializable
@@ -112,6 +122,7 @@ private:
     // progress passes and runs over the agent's life, so batches do not all start with a sampled pass.
     QueryBatchTrace *BatchTrace = nullptr;
     std::uint64_t PollCounter = 0;
+    int flatRoutingMode_ = 0;
 
     // Local progress state compared before and after a progress pass to classify it as empty or productive. No member
     // initializers: an untraced pass leaves it unset, and ReadPollProgress() assigns every member.
@@ -313,6 +324,11 @@ QueryBatchInfo<QueryData, AnswerType> BuffersManagerQueryAgent<QueryData, Answer
     };
     size_t sizeOfAvgAnswerInfo = sizeof(size_t) + 1024 * sizeof(AnswerType);
     this->answersBufferManager = std::make_shared<BuffersManager<_answerInfo>>(this->comm, answersRecv, TAG_RESPONSE, sizeOfAvgAnswerInfo * 64, sizeOfAvgAnswerInfo * 8, 50, 1);
+    if(this->flatRoutingMode_ != 0)
+    {
+        this->queriesBufferManager->SetFlatRoutingMode(this->flatRoutingMode_);
+        this->answersBufferManager->SetFlatRoutingMode(this->flatRoutingMode_);
+    }
     if(Trace != nullptr)
     {
         this->queriesBufferManager->SetTrace(&Trace->QueryManager);
