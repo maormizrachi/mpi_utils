@@ -7,9 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <vector>
 #include <mpi.h>
@@ -35,23 +33,6 @@
 #define UNDEFINED_BUFFER_IDX -1
 #define FLUSH_QUERIES_NUM 50
 
-namespace buffers_manager_query_agent_detail
-{
-// Opt-in (MADVORO_FLUSH_QUERY_TAIL=1, read once per process): when a rank has submitted its last query of a batch it
-// dispatches its partly filled query buffers at once instead of after the 1024-poll-cycle dispatch timeout. The
-// messages, their contents and their per-peer order are unchanged (nothing is added to a buffer after the last
-// query); only their timing moves. Purely local, so ranks may differ without affecting any collective.
-inline bool FlushQueryTail()
-{
-    static const bool Enabled = []()
-    {
-        const char *Value = std::getenv("MADVORO_FLUSH_QUERY_TAIL");
-        return Value != nullptr and std::string(Value) == "1";
-    }();
-    return Enabled;
-}
-}
-
 template<typename QueryData, typename AnswerType>
 class BuffersManagerQueryAgent : public QueryAgent<QueryData, AnswerType>
 {
@@ -71,15 +52,6 @@ public:
     inline std::vector<std::vector<size_t>> &getRecvData() override{return this->recvData;};
     inline std::vector<int> &getRecvProc() override{return this->recvProcessorsRanks;};
     inline void SetBatchTrace(QueryBatchTrace *Trace) override{this->BatchTrace = Trace;};
-    inline void SetFlatRoutingMode(int Mode) override
-    {
-        if(Mode < 0 || Mode > 2)
-        {
-            throw std::invalid_argument("BuffersManagerQueryAgent::SetFlatRoutingMode: mode must be 0, 1, or 2");
-        }
-        this->flatRoutingMode_ = Mode;
-    }
-    inline int GetFlatRoutingMode() const override{return this->flatRoutingMode_;};
 
 private:
    struct _answerInfo : public Serializable
@@ -122,7 +94,6 @@ private:
     // progress passes and runs over the agent's life, so batches do not all start with a sampled pass.
     QueryBatchTrace *BatchTrace = nullptr;
     std::uint64_t PollCounter = 0;
-    int flatRoutingMode_ = 0;
 
     // Local progress state compared before and after a progress pass to classify it as empty or productive. No member
     // initializers: an untraced pass leaves it unset, and ReadPollProgress() assigns every member.
@@ -324,11 +295,6 @@ QueryBatchInfo<QueryData, AnswerType> BuffersManagerQueryAgent<QueryData, Answer
     };
     size_t sizeOfAvgAnswerInfo = sizeof(size_t) + 1024 * sizeof(AnswerType);
     this->answersBufferManager = std::make_shared<BuffersManager<_answerInfo>>(this->comm, answersRecv, TAG_RESPONSE, sizeOfAvgAnswerInfo * 64, sizeOfAvgAnswerInfo * 8, 50, 1);
-    if(this->flatRoutingMode_ != 0)
-    {
-        this->queriesBufferManager->SetFlatRoutingMode(this->flatRoutingMode_);
-        this->answersBufferManager->SetFlatRoutingMode(this->flatRoutingMode_);
-    }
     if(Trace != nullptr)
     {
         this->queriesBufferManager->SetTrace(&Trace->QueryManager);
@@ -409,10 +375,6 @@ QueryBatchInfo<QueryData, AnswerType> BuffersManagerQueryAgent<QueryData, Answer
                 #endif // TIMING
 
                 this->finishedMyQueries = true;
-                if(buffers_manager_query_agent_detail::FlushQueryTail())
-                {
-                    this->queriesBufferManager->DispatchAll(); // no further Add to these buffers in this batch
-                }
                 // if had several queries, but no communication was needed, send a finish message
                 if(this->shouldReceiveInTotal == this->receivedUntilNow)
                 {

@@ -13,7 +13,6 @@
 struct BuffersManagerTrace {
     std::size_t DispatchBySize = 0;   // buffer reached the size threshold
     std::size_t DispatchByTimer = 0;  // buffer waited minCyclesToDispatch progress calls
-    std::size_t DispatchByFlush = 0;  // DispatchAll (MADVORO_FLUSH_QUERY_TAIL)
     std::size_t MessagesSent = 0;
     std::size_t BytesSent = 0;
     std::size_t MessagesReceived = 0;
