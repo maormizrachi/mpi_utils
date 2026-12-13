@@ -5,6 +5,7 @@
 #include <functional>
 #include "serialize/Serializer.hpp"
 #include "mpi_commands.hpp"
+#include "mpi_exchange.hpp"
 
 template<typename T>
 struct ExchangeAnswer
@@ -17,8 +18,10 @@ struct ExchangeAnswer
     std::vector<std::vector<T>> answerByProcesses;
 };
 
-template<typename T, typename ExchangeDetermineFunc = std::function<int(const T&)>>
-ExchangeAnswer<T> dataExchange(const std::vector<T> &data, const ExchangeDetermineFunc &getOwner, const MPI_Comm &comm = MPI_COMM_WORLD)
+// Sends each of data to the rank getOwner gives it. getOwner runs on parallelFor (MPI_serial_for, or a parallel loop of
+// the same call, for a thread-safe getOwner); the MPI calls stay on the calling thread.
+template<typename T, typename ExchangeDetermineFunc = std::function<int(const T&)>, typename ParallelFor = MPI_serial_for>
+ExchangeAnswer<T> dataExchange(const std::vector<T> &data, const ExchangeDetermineFunc &getOwner, const MPI_Comm &comm = MPI_COMM_WORLD, const ParallelFor &parallelFor = ParallelFor())
 {
     int rank, size;
     MPI_Comm_rank(comm, &rank);
@@ -31,9 +34,11 @@ ExchangeAnswer<T> dataExchange(const std::vector<T> &data, const ExchangeDetermi
     std::vector<std::vector<size_t>> indicesToAllProcesses(size);
 
     size_t N = data.size();
+    std::vector<rank_t> owners(N);
+    parallelFor(N, [&](size_t i) { owners[i] = getOwner(data[i]); });
     for(size_t i = 0; i < N; i++)
     {
-        rank_t _rank = getOwner(data[i]);
+        rank_t _rank = owners[i];
         if(_rank != rank)
         {
             dataByProcesses[_rank].push_back(data[i]);

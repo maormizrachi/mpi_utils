@@ -1,42 +1,15 @@
 #ifndef THREE_PHASES_QUERY_AGENT_HPP
 #define THREE_PHASES_QUERY_AGENT_HPP
 
-#include <mpi_utils/mpi_commands.hpp>
+#include <algorithm>
+#include <chrono>
+#include <mpi_utils/mpi_alltoall.hpp>
 #include <mpi_utils/serialize/Serializer.hpp>
 #include "QueryAgent.hpp"
 
-template<typename QueryData, typename AnswerType>
-struct SubQueryAnswer 
-                        : public Serializable
-{
-public:
-    SubQueryData<QueryData> query;
-    size_t resultSize;
-    std::vector<AnswerType> result;
-
-    SubQueryAnswer(const SubQueryData<QueryData> &query, size_t resultSize, const std::vector<AnswerType> &result):
-        query(query), resultSize(resultSize), result(result)
-    {};
-
-    SubQueryAnswer(): SubQueryAnswer(SubQueryData<QueryData>(), 0, std::vector<AnswerType>()){};
-
-        size_t dump(Serializer *serializer) const override
-        {
-            size_t bytes = 0;
-            bytes += this->query.dump(serializer);
-            bytes += serializer->insert(this->result);
-            return bytes;
-        }
-        
-        size_t load(const Serializer *serializer, size_t byteOffset) override
-        {
-            size_t bytes = 0;
-            bytes += serializer->extract(this->query, byteOffset);
-            bytes += serializer->extract(this->result, byteOffset + bytes);
-            return bytes;
-        }
-};
-
+// Runs a batch in three phases, all ranks together: every query goes to the ranks its talk agent names (one
+// exchange), the queries that came are answered (see QueryAgent::setParallelFor), and the answers go back
+// (another exchange).
 template<typename QueryData, typename AnswerType>
 class ThreePhasesQueryAgent : public QueryAgent<QueryData, AnswerType>
 {
@@ -46,18 +19,26 @@ public:
     {};
 
     QueryBatchInfo<QueryData, AnswerType> runBatch(const std::vector<QueryData> &queries) override;
-    
+
     inline std::vector<std::vector<size_t>> &getRecvData() override
     {
         return this->recvData;
     }
-    
+
     inline std::vector<int> &getRecvProc() override
     {
         return this->recvProcessorsRanks;
     }
 
+    inline void SetBatchTrace(QueryBatchTrace *Trace) override
+    {
+        this->BatchTrace = Trace;
+    }
+
 private:
+    QueryBatchTrace *BatchTrace = nullptr;
+    // The ranks that sent answers with values, in the order they first did (over the batches), and for each,
+    // where the values it sent in the last batch are in that batch's result
     std::vector<int> recvProcessorsRanks;
     std::vector<std::vector<size_t>> recvData;
 };
@@ -65,84 +46,122 @@ private:
 template<typename QueryData, typename AnswerType>
 QueryBatchInfo<QueryData, AnswerType> ThreePhasesQueryAgent<QueryData, AnswerType>::runBatch(const std::vector<QueryData> &queries)
 {
-    using QI = QueryInfo<QueryData, AnswerType>;
-    using SQD = SubQueryData<QueryData>;
-    using SQA = SubQueryAnswer<QueryData, AnswerType>;
-    
-    std::vector<QI> queriesAnswers;
-    std::vector<AnswerType> result;
-    std::vector<std::vector<AnswerType>> dataByRanks(this->size);
+    using SubQuery = SubQueryData<QueryData>;
+    using SubAnswer = SubQueryAnswer<AnswerType>;
+    using TraceClock = std::chrono::steady_clock;
+    const auto secondsSince = [](const auto &start) { return std::chrono::duration<double>(TraceClock::now() - start).count(); };
 
-    // phase 1 - send all queries
-    std::vector<std::vector<SQD>> to(this->size);
-    size_t resultsShouldGet = 0;
-    size_t queryID = 0; // equals to `queriesAnswers.size()` when used
+    QueryBatchTrace *const Trace = this->BatchTrace;
+    if(Trace != nullptr)
+    {
+        *Trace = QueryBatchTrace();
+    }
+
+    QueryBatchInfo<QueryData, AnswerType> batch;
+    batch.dataByRanks.resize(this->size);
+
+    // 1. Every query to the ranks that may have values for it
+    const auto submitStart = TraceClock::now();
+    std::vector<std::vector<SubQuery>> toRanks(this->size);
+    size_t subQueriesSent = 0;
+    batch.queriesAnswers.reserve(queries.size());
     for(const QueryData &query : queries)
     {
-        QI info = {query, queryID, std::vector<AnswerType>()};
-        queriesAnswers.emplace_back(info);
-        for(int _rank : this->talkAgent->getTalkList(query))
-        {
-            if(_rank == this->rank and not this->sendToSelf)
-            {
-                continue;
-            }
-            to[_rank].push_back({query, queryID});
-            resultsShouldGet++;
-        }
-        queryID++;
-    }
-    
-    std::vector<std::vector<SQD>> from = MPI_Exchange_all_to_all(to, this->comm);
-
-    std::vector<std::vector<SQA>> answers(this->size);
-    for(int _rank = 0; _rank < this->size; _rank++)
-    {
-        std::vector<SQA> &answersFromRank = answers[_rank];
-        std::cout << "from rank " << _rank << ", got " << from[_rank].size() << " queries" << std::endl;
-        for(const SQD &subQuery : from[_rank])
-        {
-            answersFromRank.emplace_back();
-            SQA &ans = answersFromRank.back();
-            ans.query = subQuery;
-            ans.result = this->answerAgent->answer(subQuery.data, _rank);     
-            ans.resultSize = ans.result.size();
-            std::cout << "[rank " << this->rank << "] subQuery is " << ans.query.data << " (ID " << ans.query.parent_id << "), answer is " << ans.result << std::endl;
-        }
-    }
-
-    // TODO: the problem - the size of the sent variables is not fixed
-    
-    std::vector<std::vector<SQA>> answersFromRanks = MPI_Exchange_all_to_all(answers, this->comm);
-    for(int _rank = 0; _rank < this->size; _rank++)
-    {
-        std::vector<SQA> &answersFromRank = answersFromRanks[_rank];
-        std::cout << "rank " << this->rank << " inspects rank " << _rank << ", answers from rank size is " << answersFromRank.size() << std::endl;
-        if(answersFromRank.empty())
+        const size_t id = batch.queriesAnswers.size();
+        batch.queriesAnswers.push_back({query, id, {}, {}});
+        if(this->size == 1 and not this->sendToSelf)
         {
             continue;
         }
-        this->recvProcessorsRanks.push_back(_rank);
-        size_t receivedBeforeThisRank = result.size();
-        for(SQA &ans : answersFromRank)
+        for(const int &rank : this->talkAgent->getTalkList(query))
         {
-            size_t queryID = ans.query.parent_id;
-            std::cout << "ans.query is " << ans.query.data << " (ID " << queryID << "), ans.resultSize is " << ans.resultSize << ", ans.resukt is " << ans.result << std::endl;
-            queriesAnswers[queryID].finalResults.insert(queriesAnswers[queryID].finalResults.cend(), ans.result.cbegin(), ans.result.cend());
-            dataByRanks[_rank].insert(dataByRanks[_rank].cend(), ans.result.cbegin(), ans.result.cend());
-            result.insert(result.cend(), ans.result.cbegin(), ans.result.cend());
+            if(rank != this->rank or this->sendToSelf)
+            {
+                toRanks[rank].emplace_back(query, id);
+                ++subQueriesSent;
+            }
         }
-        this->recvData.emplace_back();
-        std::vector<size_t> &receivedFromRank = this->recvData.back();
-        receivedFromRank.resize(result.size() - receivedBeforeThisRank);
-        std::iota(receivedFromRank.begin(), receivedFromRank.end(), 0);
+    }
+    auto start = TraceClock::now();
+    std::vector<std::vector<SubQuery>> fromRanks = MPI_Exchange_all_to_all_sparse(toRanks, this->comm);
+    const double sendExchangeSeconds = secondsSince(start);
+    batch.communicatingSeconds += sendExchangeSeconds;
+    if(Trace != nullptr)
+    {
+        Trace->SubmitSeconds += secondsSince(submitStart);
+        Trace->SubQueriesSent = subQueriesSent;
     }
 
-    #ifdef TIMING
-        std::chrono::_V2::system_clock::time_point beginClockTime; 
-        double finishSubmittingTime;
-        double receivedAllTime;
-    #endif // TIMING
-    return {queriesAnswers, result, dataByRanks};
+    // 2. The queries that came, by rank
+    std::vector<std::pair<int, SubQuery>> received;
+    for(int rank = 0; rank < this->size; ++rank)
+    {
+        for(SubQuery &subQuery : fromRanks[rank])
+        {
+            received.emplace_back(rank, std::move(subQuery));
+        }
+    }
+    start = TraceClock::now();
+    std::vector<std::vector<AnswerType>> values = this->answerInRankOrder(received);
+    const double answerSeconds = secondsSince(start);
+    batch.answeringSeconds += answerSeconds;
+    if(Trace != nullptr)
+    {
+        Trace->ServeSeconds += answerSeconds;
+        Trace->QueriesAnswered = received.size();
+    }
+
+    // 3. The answers back
+    std::vector<std::vector<SubAnswer>> answersToRanks(this->size);
+    for(size_t q = 0; q < received.size(); ++q)
+    {
+        answersToRanks[received[q].first].emplace_back(received[q].second.parent_id, std::move(values[q]));
+    }
+    start = TraceClock::now();
+    std::vector<std::vector<SubAnswer>> answersFromRanks = MPI_Exchange_all_to_all_sparse(answersToRanks, this->comm);
+    const double answerExchangeSeconds = secondsSince(start);
+    batch.communicatingSeconds += answerExchangeSeconds;
+    if(Trace != nullptr)
+    {
+        Trace->DrainSeconds += answerExchangeSeconds;
+    }
+
+    // The values, by rank in the order of recvProcessorsRanks (a rank that sent values for the first time last)
+    const auto rearrangeStart = TraceClock::now();
+    size_t answersReceived = 0;
+    for(int rank = 0; rank < this->size; ++rank)
+    {
+        answersReceived += answersFromRanks[rank].size();
+        const bool sentValues = std::any_of(answersFromRanks[rank].begin(), answersFromRanks[rank].end(), [](const SubAnswer &answer) { return not answer.result.empty(); });
+        if(sentValues and std::find(this->recvProcessorsRanks.begin(), this->recvProcessorsRanks.end(), rank) == this->recvProcessorsRanks.end())
+        {
+            this->recvProcessorsRanks.push_back(rank);
+            this->recvData.emplace_back();
+        }
+    }
+    for(size_t i = 0; i < this->recvProcessorsRanks.size(); ++i)
+    {
+        const int rank = this->recvProcessorsRanks[i];
+        this->recvData[i].clear();
+        for(SubAnswer &answer : answersFromRanks[rank])
+        {
+            QueryInfo<QueryData, AnswerType> &query = batch.queriesAnswers[answer.parent_id];
+            for(AnswerType &value : answer.result)
+            {
+                query.resultIndices.push_back(batch.result.size());
+                this->recvData[i].push_back(batch.result.size());
+                query.finalResults.push_back(value);
+                batch.dataByRanks[rank].push_back(value);
+                batch.result.push_back(std::move(value));
+            }
+        }
+    }
+    if(Trace != nullptr)
+    {
+        Trace->RearrangeSeconds += secondsSince(rearrangeStart);
+        Trace->AnswersReceived = answersReceived;
+    }
+    return batch;
 }
+
 #endif // THREE_PHASES_QUERY_AGENT_HPP

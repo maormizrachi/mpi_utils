@@ -16,9 +16,7 @@
 #include <boost/container/flat_set.hpp>
 #include <unordered_set>
 
-#ifdef TIMING
-    #include <chrono>
-#endif // TIMING
+#include <chrono>
 
 #include "QueryAgent.hpp"
 #include <mpi_utils/serialize/Serializer.hpp>
@@ -54,37 +52,22 @@ public:
     inline void SetBatchTrace(QueryBatchTrace *Trace) override{this->BatchTrace = Trace;};
 
 private:
-   struct _answerInfo : public Serializable
-   {
-    public:
-        size_t parent_id;
-        std::vector<AnswerType> result;
-
-        _answerInfo(size_t parent_id = std::numeric_limits<size_t>::max(), std::vector<AnswerType> result = std::vector<AnswerType>()) : parent_id(parent_id), result(result)
-        {}
-   
-        virtual size_t load(const Serializer *serializer, size_t byteOffset) override
-        {
-            size_t bytes = 0;
-            bytes += serializer->extract(this->parent_id, byteOffset);
-            bytes += serializer->extract(this->result, byteOffset + bytes);
-            return bytes;
-        }
-
-        virtual size_t dump(Serializer *serializer) const override
-        {
-            size_t bytes = 0;
-            bytes += serializer->insert(this->parent_id);
-            bytes += serializer->insert(this->result);
-            return bytes;
-        }
-    };
+    using _answerInfo = SubQueryAnswer<AnswerType>;
 
     std::shared_ptr<BuffersManager<_subQueryData>> queriesBufferManager;
     std::shared_ptr<BuffersManager<_answerInfo>> answersBufferManager;
     std::shared_ptr<AmountManager> finishManager;
     std::vector<std::pair<rank_t, _subQueryData>> queriesToHandle;
     std::vector<std::pair<rank_t, _answerInfo>> answersToHandle;
+    // An answer received: its query, its rank, and where its points start among the rank's data
+    struct _answerPlace
+    {
+        size_t queryId;
+        rank_t rank;
+        size_t offset;
+        size_t count;
+    };
+    std::vector<_answerPlace> answerPlaces;
 
     size_t receivedUntilNow; // number of answers I received until now
     size_t shouldReceiveInTotal; // number of answers I have to receive (to know when to finish)
@@ -174,6 +157,7 @@ void BuffersManagerQueryAgent<QueryData, AnswerType>::receiveAnswers(_queryBatch
     {
         ++this->receivedUntilNow;
         size_t id = answer.parent_id;
+        this->answerPlaces.push_back({id, rank, batch.dataByRanks[rank].size(), answer.result.size()});
         queries[id].finalResults.insert(queries[id].finalResults.end(), answer.result.begin(), answer.result.end());
         batch.dataByRanks[rank].insert(batch.dataByRanks[rank].end(), answer.result.begin(), answer.result.end());
     }
@@ -188,12 +172,12 @@ void BuffersManagerQueryAgent<QueryData, AnswerType>::receiveAnswers(_queryBatch
 template<typename QueryData, typename AnswerType>
 void BuffersManagerQueryAgent<QueryData, AnswerType>::answerQueries()
 {
-    for(const auto &[rank, query] : this->queriesToHandle)
+    std::vector<std::vector<AnswerType>> answers = this->answerInRankOrder(this->queriesToHandle);
+    // sent in the order the queries came
+    for(size_t q = 0; q < answers.size(); ++q)
     {
-        _answerInfo info;
-        info.parent_id = query.parent_id;
-        info.result = this->answerAgent->answer(query.data, rank);
-        this->answersBufferManager->Add(rank, info);
+        const auto &[rank, query] = this->queriesToHandle[q];
+        this->answersBufferManager->Add(rank, _answerInfo(query.parent_id, std::move(answers[q])));
     }
     this->queriesToHandle.clear();
 }
@@ -235,9 +219,11 @@ template<typename QueryData, typename AnswerType>
 void BuffersManagerQueryAgent<QueryData, AnswerType>::rearrangeResult(_queryBatchInfo &queriesBatch)
 {
      // make receive, by the order of the recv array
+    std::vector<size_t> rankStart(this->size, 0); // where each rank's data starts in the result
     for(size_t i = 0; i < this->recvProcessorsRanks.size(); i++)
     {
         int _rank = this->recvProcessorsRanks[i];
+        rankStart[_rank] = queriesBatch.result.size();
         std::vector<size_t> &rankRecvData = this->recvData[i]; // indices vector
         const std::vector<AnswerType> &newDataFromRank = queriesBatch.dataByRanks[_rank]; // the data itself
         rankRecvData.reserve(newDataFromRank.size());
@@ -249,6 +235,15 @@ void BuffersManagerQueryAgent<QueryData, AnswerType>::rearrangeResult(_queryBatc
             queriesBatch.result.emplace_back(_data);
         }
     }
+    for(const _answerPlace &place : this->answerPlaces)
+    {
+        std::vector<size_t> &indices = queriesBatch.queriesAnswers[place.queryId].resultIndices;
+        for(size_t k = 0; k < place.count; ++k)
+        {
+            indices.push_back(rankStart[place.rank] + place.offset + k);
+        }
+    }
+    this->answerPlaces.clear();
 }
 
 template<typename QueryData, typename AnswerType>
@@ -273,6 +268,7 @@ QueryBatchInfo<QueryData, AnswerType> BuffersManagerQueryAgent<QueryData, Answer
 
     this->receivedUntilNow = 0; // reset the receive counter
     this->shouldReceiveInTotal = 0; // reset the should-be-received counter
+    this->answerPlaces.clear();
     for(std::vector<size_t> &_receivedDataFromRank : this->recvData)
     {
         _receivedDataFromRank.clear();
@@ -392,15 +388,18 @@ QueryBatchInfo<QueryData, AnswerType> BuffersManagerQueryAgent<QueryData, Answer
             PollQueryEnd = TraceClock::now();
         }
         this->receiveAnswers(queriesBatch);
-        if(ToAnswer > 0)
+        if(not this->queriesToHandle.empty())
         {
+            const size_t answeredCount = this->queriesToHandle.size();
             ServeStart = TraceClock::now();
-        }
-        this->answerQueries();
-        if(ToAnswer > 0)
-        {
-            Trace->ServeSeconds += std::chrono::duration<double>(TraceClock::now() - ServeStart).count();
-            Trace->QueriesAnswered += ToAnswer;
+            this->answerQueries();
+            const double answeredSeconds = std::chrono::duration<double>(TraceClock::now() - ServeStart).count();
+            queriesBatch.answeringSeconds += answeredSeconds;
+            if(Trace != nullptr)
+            {
+                Trace->ServeSeconds += answeredSeconds;
+                Trace->QueriesAnswered += answeredCount;
+            }
         }
         this->answersBufferManager->HandleIncomingOutcoming();
         this->queriesBufferManager->HandleIncomingOutcoming();
@@ -504,10 +503,14 @@ QueryBatchInfo<QueryData, AnswerType> BuffersManagerQueryAgent<QueryData, Answer
         TraceLap(Trace->TeardownSeconds);
     }
 
+    const auto barrierStart = TraceClock::now();
     MPI_Barrier(this->comm);
+    const auto barrierEnd = TraceClock::now();
+    queriesBatch.communicatingSeconds = std::chrono::duration<double>(barrierEnd - barrierStart).count();
     if(Trace != nullptr)
     {
-        TraceLap(Trace->FinalBarrierSeconds);
+        Trace->FinalBarrierSeconds += std::chrono::duration<double>(barrierEnd - TraceMark).count();
+        TraceMark = barrierEnd;
     }
 
     this->rearrangeResult(queriesBatch);
