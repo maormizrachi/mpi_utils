@@ -4,13 +4,13 @@ A lightweight C++17 header-only library for MPI communication utilities.
 
 ## Overview
 
-cpp-MPI-utils provides type-safe, serialization-based MPI communication patterns for C++ applications. It wraps common point-to-point, all-to-all, and collective operations behind template functions that work with trivial types, STL containers, and user-defined types implementing the `Serializable` interface.
+cpp-MPI-utils provides type-safe, serialization-based MPI communication patterns for C++ applications. It wraps common point-to-point, all-to-all, and collective operations behind template functions that work with trivial types, STL containers, and user-defined types that define `dump` and `load`.
 
 The library is designed to be included directly in a project with no separate compilation step.
 
 ## Features
 
-- **Serialization framework** — `Serializer` and `Serializable` for byte-buffer packing of scalars, strings, pairs, vectors, and custom types
+- **Serialization framework** — `Serializer` and the `is_serializable` trait for byte-buffer packing of scalars, strings, pairs, vectors, and custom types
 - **Type-safe exchange** — point-to-point send/receive with automatic serialization (`MPI_exchange_data`, `MPI_exchange_data_indexed`)
 - **All-to-all patterns** — dense and sparse all-to-all, exchange by rank correspondents, and ownership-based redistribution
 - **Collectives** — broadcast, gather, scatter, and all-gather of serialized data (`MPI_Bcast_serializable`, `MPI_Gatherv_serializable`, `MPI_All_cast`, `MPI_Spread`)
@@ -73,7 +73,7 @@ int main(int argc, char** argv)
 }
 ```
 
-For custom types, inherit from `Serializable` and implement `dump` / `load`; the `Serializer` will dispatch automatically via `is_serializable`.
+For custom types, define `size_t dump(Serializer *) const` and `size_t load(const Serializer *, std::size_t)`; the `Serializer` calls them on the type itself (no base class, no vtable), as `is_serializable` detects. A type with only one of them, or with another signature, does not compile.
 
 ## API Reference
 
@@ -86,7 +86,7 @@ For custom types, inherit from `Serializable` and implement `dump` / `load`; the
 | `mpi_utils/mpi_reduce.hpp` | `MPI_Min_loc`, `MPI_Max_loc` (scalar and vector overloads) |
 | `mpi_utils/exchange.hpp` | `dataExchange` — route items to owner ranks and gather responses |
 | `mpi_utils/serialize/Serializer.hpp` | Byte-buffer serialization for supported types |
-| `mpi_utils/serialize/Serializable.hpp` | Base class and trait for user-defined serializable types |
+| `mpi_utils/serialize/Serializable.hpp` | The `is_serializable` trait for user-defined serializable types |
 | `mpi_utils/MpiUtilsError.hpp` | Exception type with structured diagnostic entries |
 | `mpi_utils/types.h` | Common type aliases (`rank_t`) and template utilities |
 | `mpi_utils/MPI_complex_dtype.hpp` | Extension point for native MPI datatypes on specialized types |

@@ -11,7 +11,6 @@
 
 template<typename QueryData>
 struct SubQueryData
-                    : public Serializable
 {
     size_t parent_id;
     QueryData data;
@@ -19,11 +18,9 @@ struct SubQueryData
     SubQueryData(const QueryData &data, size_t parent_id): data(data), parent_id(parent_id)
     {};
 
-    virtual ~SubQueryData() = default;
-
     SubQueryData(): data(QueryData()), parent_id(0){};
 
-        virtual size_t load(const Serializer *serializer, size_t byteOffset) override
+        size_t load(const Serializer *serializer, size_t byteOffset)
         {
             size_t bytes = 0;
             bytes += serializer->extract(this->parent_id, byteOffset);
@@ -31,7 +28,7 @@ struct SubQueryData
             return bytes;
         }
 
-        virtual size_t dump(Serializer *serializer) const override
+        size_t dump(Serializer *serializer) const
         {
             size_t bytes = 0;
             bytes += serializer->insert(this->parent_id);
@@ -42,7 +39,7 @@ struct SubQueryData
 
 // The answer to a sub-query: its query's id, and the values found
 template<typename AnswerType>
-struct SubQueryAnswer : public Serializable
+struct SubQueryAnswer
 {
     size_t parent_id;
     std::vector<AnswerType> result;
@@ -50,7 +47,7 @@ struct SubQueryAnswer : public Serializable
     SubQueryAnswer(size_t parent_id = std::numeric_limits<size_t>::max(), std::vector<AnswerType> result = std::vector<AnswerType>()) : parent_id(parent_id), result(std::move(result))
     {}
 
-    virtual size_t load(const Serializer *serializer, size_t byteOffset) override
+    size_t load(const Serializer *serializer, size_t byteOffset)
     {
         size_t bytes = 0;
         bytes += serializer->extract(this->parent_id, byteOffset);
@@ -58,7 +55,7 @@ struct SubQueryAnswer : public Serializable
         return bytes;
     }
 
-    virtual size_t dump(Serializer *serializer) const override
+    size_t dump(Serializer *serializer) const
     {
         size_t bytes = 0;
         bytes += serializer->insert(this->parent_id);
