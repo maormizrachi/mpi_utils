@@ -173,7 +173,7 @@ size_t Serializer::insert(const std::vector<T> &data)
     size_t vectorBytes = 0;
     vectorBytes = this->insert_all(data);
     bytes += vectorBytes;
-    *(reinterpret_cast<size_t*>(this->internal.data() + putSizeIdx)) = vectorBytes;
+    std::memcpy(this->internal.data() + putSizeIdx, &vectorBytes, sizeof(vectorBytes));
     return bytes;
 }
 
