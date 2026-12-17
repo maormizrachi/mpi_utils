@@ -3,8 +3,9 @@
 
 #include <algorithm>
 #include <cassert>
-#include <chrono>
 #include <cstddef>
+#include <cstring>
+#include <limits>
 #include <type_traits>
 #include <typeinfo>
 #include <vector>
@@ -13,6 +14,9 @@
 #include "MpiUtilsError.hpp"
 
 #define MPI_EXCHANGE_TAG 5
+#ifndef MPI_EXCHANGE_COUNT_TAG
+#define MPI_EXCHANGE_COUNT_TAG 1046
+#endif
 
 //! \brief Runs task(i) for i in [0, n) one after another. A parallel loop with the same call replaces it where the
 //! tasks may run at once (the exchanges below pack and unpack one correspondent per task).
@@ -32,48 +36,129 @@ namespace mpi_exchange_detail
 {
 // Sends senders[i] to correspondents[i], and receives one message from each correspondent: receivers[i] is the
 // message of correspondents[i]. MPI calls only: the caller packs and unpacks.
-// BarrierWaitSeconds (diagnostics only): when non-null, the wall seconds of the closing MPI_Barrier are added to it.
+// Uses known-peer non-blocking count + payload MPI_Irecv/MPI_Isend + MPI_Waitall with distinct tags, eliminating
+// MPI_Probe(MPI_ANY_SOURCE) and the unconditional closing MPI_Barrier(MPI_COMM_WORLD).
+// BarrierWaitSeconds (diagnostics only): retained for signature compatibility; remains unchanged (0 barrier wait).
 inline std::vector<Serializer> exchange_serialized(const std::vector<rank_t> &correspondents, const std::vector<Serializer> &senders, const char *typeName, double *BarrierWaitSeconds = nullptr)
 {
-	std::vector<MPI_Request> req(correspondents.size());
-	for(size_t i = 0; i < correspondents.size(); ++i)
+	(void)typeName;
+	(void)BarrierWaitSeconds;
+
+	const size_t n = correspondents.size();
+	assert(senders.size() == n);
+	std::vector<Serializer> receivers(n);
+	if(n == 0)
 	{
-		MPI_Isend((senders[i].size() > 0)? senders[i].getData() : NULL, senders[i].size(), MPI_CHAR, correspondents[i], MPI_EXCHANGE_TAG, MPI_COMM_WORLD, &req[i]);
+		return receivers;
 	}
 
-	std::vector<Serializer> receivers(correspondents.size());
-	for(size_t i = 0; i < correspondents.size(); ++i)
+	int myRank = 0;
+	MPI_Comm_rank(MPI_COMM_WORLD, &myRank);
+
+	// Phase 1: known-peer non-blocking byte-count handshake (distinct tag guarantees back-to-back calls cannot collide
+	// without a global MPI_Barrier, because no peer can start Phase 2 of call k+1 before both peers enter call k+1).
+	std::vector<unsigned long long> sendCounts(n, 0);
+	std::vector<unsigned long long> recvCounts(n, 0);
+	std::vector<MPI_Request> requests;
+	requests.reserve(2 * n);
+
+	for(size_t i = 0; i < n; ++i)
 	{
-		MPI_Status status;
-		MPI_Probe(MPI_ANY_SOURCE, MPI_EXCHANGE_TAG, MPI_COMM_WORLD, &status);
-		int count;
-		MPI_Get_count(&status, MPI_CHAR, &count);
-		size_t location = std::distance(correspondents.begin(), std::find(correspondents.begin(), correspondents.end(), status.MPI_SOURCE));
-		if(location >= correspondents.size())
+		sendCounts[i] = static_cast<unsigned long long>(senders[i].size());
+		if(correspondents[i] == myRank)
 		{
-			MpiUtilsError eo("Bad location in mpi exchange");
-			eo.addEntry("Type", typeName);
-			eo.addEntry("Location (Index)", location);
-			eo.addEntry("Correspondents.size()", correspondents.size());
-			throw eo;
+			recvCounts[i] = sendCounts[i];
+			continue;
 		}
-		receivers[location].resize(count);
-		MPI_Recv(receivers[location].getData(), count, MPI_CHAR, status.MPI_SOURCE, status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+		MPI_Request req;
+		MPI_Irecv(&recvCounts[i], 1, MPI_UNSIGNED_LONG_LONG, correspondents[i], MPI_EXCHANGE_COUNT_TAG, MPI_COMM_WORLD, &req);
+		requests.push_back(req);
 	}
-	if(not req.empty())
+
+	const size_t startIdx = static_cast<size_t>(myRank) % n;
+	for(size_t k = 0; k < n; ++k)
 	{
-		MPI_Waitall(static_cast<int>(correspondents.size()), &req[0], MPI_STATUSES_IGNORE);
+		const size_t i = (startIdx + k) % n;
+		if(correspondents[i] == myRank)
+		{
+			continue;
+		}
+		MPI_Request req;
+		MPI_Isend(&sendCounts[i], 1, MPI_UNSIGNED_LONG_LONG, correspondents[i], MPI_EXCHANGE_COUNT_TAG, MPI_COMM_WORLD, &req);
+		requests.push_back(req);
 	}
-	if(BarrierWaitSeconds != nullptr)
+
+	if(!requests.empty())
 	{
-		const std::chrono::steady_clock::time_point BarrierStart = std::chrono::steady_clock::now();
-		MPI_Barrier(MPI_COMM_WORLD);
-		*BarrierWaitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - BarrierStart).count();
+		if(requests.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+		{
+			throw MpiUtilsError("exchange_serialized: Phase 1 request count exceeds MPI int");
+		}
+		MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
 	}
-	else
+
+	// Phase 2: pre-post all non-zero payload MPI_Irecv directly into final buffers, then MPI_Isend + single MPI_Waitall.
+	static constexpr size_t MPI_EXCHANGE_CHUNK = static_cast<size_t>(std::numeric_limits<int>::max());
+	requests.clear();
+
+	for(size_t i = 0; i < n; ++i)
 	{
-		MPI_Barrier(MPI_COMM_WORLD);
+		const size_t rBytes = static_cast<size_t>(recvCounts[i]);
+		if(rBytes == 0)
+		{
+			continue;
+		}
+		receivers[i].resize(rBytes);
+		if(correspondents[i] == myRank)
+		{
+			std::memcpy(receivers[i].getData(), senders[i].getData(), rBytes);
+			continue;
+		}
+		char *const base = receivers[i].getData();
+		size_t remaining = rBytes;
+		size_t offset = 0;
+		while(remaining > 0)
+		{
+			const int chunk = static_cast<int>(std::min(remaining, MPI_EXCHANGE_CHUNK));
+			MPI_Request req;
+			MPI_Irecv(base + offset, chunk, MPI_CHAR, correspondents[i], MPI_EXCHANGE_TAG, MPI_COMM_WORLD, &req);
+			requests.push_back(req);
+			offset += static_cast<size_t>(chunk);
+			remaining -= static_cast<size_t>(chunk);
+		}
 	}
+
+	for(size_t k = 0; k < n; ++k)
+	{
+		const size_t i = (startIdx + k) % n;
+		const size_t sBytes = static_cast<size_t>(sendCounts[i]);
+		if(sBytes == 0 || correspondents[i] == myRank)
+		{
+			continue;
+		}
+		const char *const base = senders[i].getData();
+		size_t remaining = sBytes;
+		size_t offset = 0;
+		while(remaining > 0)
+		{
+			const int chunk = static_cast<int>(std::min(remaining, MPI_EXCHANGE_CHUNK));
+			MPI_Request req;
+			MPI_Isend(base + offset, chunk, MPI_CHAR, correspondents[i], MPI_EXCHANGE_TAG, MPI_COMM_WORLD, &req);
+			requests.push_back(req);
+			offset += static_cast<size_t>(chunk);
+			remaining -= static_cast<size_t>(chunk);
+		}
+	}
+
+	if(!requests.empty())
+	{
+		if(requests.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+		{
+			throw MpiUtilsError("exchange_serialized: Phase 2 request count exceeds MPI int");
+		}
+		MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+	}
+
 	return receivers;
 }
 } // namespace mpi_exchange_detail
@@ -82,7 +167,7 @@ inline std::vector<Serializer> exchange_serialized(const std::vector<rank_t> &co
 \brief Sends data[indices[i]] (each with its `extent` values) to correspondents[i], and returns what each correspondent
 sent. `parallelFor` packs and unpacks one correspondent per task (MPI_serial_for, or a parallel loop of the same call);
 the MPI calls stay on the calling thread.
-BarrierWaitSeconds (diagnostics only): when non-null, the wall seconds of the closing MPI_Barrier are added to it.
+BarrierWaitSeconds (diagnostics only): retained for signature compatibility; exchange_serialized no longer executes a closing MPI_Barrier.
 */
 template<typename T, typename Index_T = size_t, typename ParallelFor = MPI_serial_for,
 	std::enable_if_t<!std::is_convertible_v<ParallelFor, double*>, int> = 0>

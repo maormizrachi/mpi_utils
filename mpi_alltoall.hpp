@@ -222,72 +222,67 @@ std::vector<std::pair<rank_t, std::vector<T>>> MPI_Exchange_sparse_by_rank(const
 
         std::vector<std::pair<rank_t, std::vector<T>>> result;
         result.reserve(incomingRanks.size());
-
-        boost::container::flat_map<rank_t, size_t> resultIndex;
         for(rank_t _rank : incomingRanks)
         {
-            resultIndex[_rank] = result.size();
             result.emplace_back(_rank, std::vector<T>(recvCounts[_rank]));
         }
 
-        if(sendCounts[myRank] > 0)
+        std::vector<MPI_Request> requests;
+        requests.reserve(incomingRanks.size() + outgoingRanks.size());
+
+        for(size_t i = 0; i < incomingRanks.size(); ++i)
         {
-            std::memcpy(result[resultIndex[myRank]].second.data(),
-                        data[myRank].data(),
-                        sendCounts[myRank] * sizeof(T));
+            const rank_t recvFrom = incomingRanks[i];
+            const size_t rCnt = recvCounts[recvFrom];
+            if(recvFrom == myRank)
+            {
+                std::memcpy(result[i].second.data(),
+                            data[myRank].data(),
+                            rCnt * sizeof(T));
+                continue;
+            }
+            T *const base = result[i].second.data();
+            size_t remaining = rCnt;
+            size_t offset = 0;
+            while(remaining > 0)
+            {
+                const int chunk = static_cast<int>(std::min(remaining, MPI_SPARSE_CHUNK));
+                MPI_Request request;
+                MPI_Irecv(base + offset, chunk, dtype, recvFrom, tag, comm, &request);
+                requests.push_back(request);
+                offset += static_cast<size_t>(chunk);
+                remaining -= static_cast<size_t>(chunk);
+            }
         }
 
-        for(rank_t step = 1; step < size; step++)
+        const auto outStartIt = std::upper_bound(outgoingRanks.begin(), outgoingRanks.end(), myRank);
+        const size_t outStartIdx = static_cast<size_t>(outStartIt - outgoingRanks.begin());
+        const size_t outCount = outgoingRanks.size();
+        for(size_t k = 0; k < outCount; ++k)
         {
-            rank_t sendTo   = (myRank + step) % size;
-            rank_t recvFrom = (myRank - step + size) % size;
-
-            size_t sCnt = sendCounts[sendTo];
-            size_t rCnt = recvCounts[recvFrom];
-
-            if(sCnt == 0 && rCnt == 0)
+            const rank_t sendTo = outgoingRanks[(outStartIdx + k) % outCount];
+            if(sendTo == myRank)
             {
                 continue;
             }
-
-            std::vector<MPI_Request> requests;
-
-            if(rCnt > 0)
+            const T *const base = data[sendTo].data();
+            size_t remaining = sendCounts[sendTo];
+            size_t offset = 0;
+            while(remaining > 0)
             {
-                T *base = result[resultIndex[recvFrom]].second.data();
-                size_t remaining = rCnt;
-                size_t offset = 0;
-                while(remaining > 0)
-                {
-                    int chunk = static_cast<int>(std::min(remaining, MPI_SPARSE_CHUNK));
-                    MPI_Request request;
-                    MPI_Irecv(base + offset, chunk, dtype, recvFrom, tag, comm, &request);
-                    requests.push_back(request);
-                    offset += chunk;
-                    remaining -= chunk;
-                }
+                const int chunk = static_cast<int>(std::min(remaining, MPI_SPARSE_CHUNK));
+                MPI_Request request;
+                MPI_Isend(base + offset, chunk, dtype, sendTo, tag, comm, &request);
+                requests.push_back(request);
+                offset += static_cast<size_t>(chunk);
+                remaining -= static_cast<size_t>(chunk);
             }
+        }
 
-            if(sCnt > 0)
-            {
-                const T *base = data[sendTo].data();
-                size_t remaining = sCnt;
-                size_t offset = 0;
-                while(remaining > 0)
-                {
-                    int chunk = static_cast<int>(std::min(remaining, MPI_SPARSE_CHUNK));
-                    MPI_Request request;
-                    MPI_Isend(base + offset, chunk, dtype, sendTo, tag, comm, &request);
-                    requests.push_back(request);
-                    offset += chunk;
-                    remaining -= chunk;
-                }
-            }
-
-            if(!requests.empty())
-            {
-                MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
-            }
+        if(!requests.empty())
+        {
+            MPI_Waitall(MPI_serialize_count_to_int(requests.size(), "MPI_Exchange_sparse_by_rank"),
+                        requests.data(), MPI_STATUSES_IGNORE);
         }
 
         return result;
@@ -337,80 +332,89 @@ std::vector<std::pair<rank_t, std::vector<T>>> MPI_Exchange_sparse_by_rank(const
     rank_t myRank;
     MPI_Comm_rank(comm, &myRank);
 
-    std::vector<Serializer> recvBuffers(size);
-
-    if(sendBytes[myRank] > 0)
+    std::vector<size_t> recvOffsets(incomingRanks.size(), 0);
+    size_t totalRecv = 0;
+    for(size_t i = 0; i < incomingRanks.size(); ++i)
     {
-        recvBuffers[myRank].resize(sendBytes[myRank]);
-        std::memcpy(recvBuffers[myRank].getData(), send.getData() + sendOffsets[myRank], sendBytes[myRank]);
+        recvOffsets[i] = totalRecv;
+        totalRecv += recvBytes[incomingRanks[i]];
     }
 
-    for(rank_t step = 1; step < size; step++)
+    Serializer recvBuf;
+    if(totalRecv > 0)
     {
-        rank_t sendTo   = (myRank + step) % size;
-        rank_t recvFrom = (myRank - step + size) % size;
+        recvBuf.resize(totalRecv);
+    }
 
-        size_t sBytes = sendBytes[sendTo];
-        size_t rBytes = recvBytes[recvFrom];
+    std::vector<MPI_Request> requests;
+    requests.reserve(incomingRanks.size() + outgoingRanks.size());
 
-        if(sBytes == 0 && rBytes == 0)
+    char *const recvBase = recvBuf.getData();
+    for(size_t i = 0; i < incomingRanks.size(); ++i)
+    {
+        const rank_t recvFrom = incomingRanks[i];
+        const size_t rBytes = recvBytes[recvFrom];
+        if(recvFrom == myRank)
+        {
+            std::memcpy(recvBase + recvOffsets[i],
+                        send.getData() + sendOffsets[myRank],
+                        rBytes);
+            continue;
+        }
+        char *const base = recvBase + recvOffsets[i];
+        size_t remaining = rBytes;
+        size_t offset = 0;
+        while(remaining > 0)
+        {
+            const int chunk = static_cast<int>(std::min(remaining, MPI_SPARSE_CHUNK));
+            MPI_Request request;
+            MPI_Irecv(base + offset, chunk, MPI_BYTE, recvFrom, tag, comm, &request);
+            requests.push_back(request);
+            offset += static_cast<size_t>(chunk);
+            remaining -= static_cast<size_t>(chunk);
+        }
+    }
+
+    const char *const sendBase = send.getData();
+    const auto outStartIt = std::upper_bound(outgoingRanks.begin(), outgoingRanks.end(), myRank);
+    const size_t outStartIdx = static_cast<size_t>(outStartIt - outgoingRanks.begin());
+    const size_t outCount = outgoingRanks.size();
+    for(size_t k = 0; k < outCount; ++k)
+    {
+        const rank_t sendTo = outgoingRanks[(outStartIdx + k) % outCount];
+        if(sendTo == myRank)
         {
             continue;
         }
-
-        if(rBytes > 0)
+        const char *const base = sendBase + sendOffsets[sendTo];
+        size_t remaining = sendBytes[sendTo];
+        size_t offset = 0;
+        while(remaining > 0)
         {
-            recvBuffers[recvFrom].resize(rBytes);
+            const int chunk = static_cast<int>(std::min(remaining, MPI_SPARSE_CHUNK));
+            MPI_Request request;
+            MPI_Isend(base + offset, chunk, MPI_BYTE, sendTo, tag, comm, &request);
+            requests.push_back(request);
+            offset += static_cast<size_t>(chunk);
+            remaining -= static_cast<size_t>(chunk);
         }
+    }
 
-        std::vector<MPI_Request> requests;
-
-        if(rBytes > 0)
-        {
-            char *base = recvBuffers[recvFrom].getData();
-            size_t remaining = rBytes;
-            size_t offset = 0;
-            while(remaining > 0)
-            {
-                int chunk = static_cast<int>(std::min(remaining, MPI_SPARSE_CHUNK));
-                MPI_Request request;
-                MPI_Irecv(base + offset, chunk, MPI_BYTE, recvFrom, tag, comm, &request);
-                requests.push_back(request);
-                offset += chunk;
-                remaining -= chunk;
-            }
-        }
-
-        if(sBytes > 0)
-        {
-            const char *base = send.getData() + sendOffsets[sendTo];
-            size_t remaining = sBytes;
-            size_t offset = 0;
-            while(remaining > 0)
-            {
-                int chunk = static_cast<int>(std::min(remaining, MPI_SPARSE_CHUNK));
-                MPI_Request request;
-                MPI_Isend(base + offset, chunk, MPI_BYTE, sendTo, tag, comm, &request);
-                requests.push_back(request);
-                offset += chunk;
-                remaining -= chunk;
-            }
-        }
-
-        if(!requests.empty())
-        {
-            MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
-        }
+    if(!requests.empty())
+    {
+        MPI_Waitall(MPI_serialize_count_to_int(requests.size(), "MPI_Exchange_sparse_by_rank"),
+                    requests.data(), MPI_STATUSES_IGNORE);
     }
 
     std::vector<std::pair<rank_t, std::vector<T>>> result;
     result.reserve(incomingRanks.size());
-    for(rank_t _rank : incomingRanks)
+    for(size_t i = 0; i < incomingRanks.size(); ++i)
     {
+        const rank_t _rank = incomingRanks[i];
         std::vector<T> values;
-        size_t bytesRead = MPI_extract_sparse_payload(recvBuffers[_rank],
+        size_t bytesRead = MPI_extract_sparse_payload(recvBuf,
                                                       values,
-                                                      0,
+                                                      recvOffsets[i],
                                                       recvBytes[_rank]);
         assert(bytesRead == recvBytes[_rank]);
         (void)bytesRead;
