@@ -111,10 +111,14 @@ QueryBatchInfo<QueryData, AnswerType> ThreePhasesQueryAgent<QueryData, AnswerTyp
         Trace->QueriesAnswered = received.size();
     }
 
-    // 3. The answers back
+    // 3. The answers back (omit 0-hit SubAnswers so empty queries send zero wire bytes and skip empty peers)
     std::vector<std::vector<SubAnswer>> answersToRanks(this->size);
     for(size_t q = 0; q < received.size(); ++q)
     {
+        if(values[q].empty())
+        {
+            continue;
+        }
         answersToRanks[received[q].first].emplace_back(received[q].second.parent_id, std::move(values[q]));
     }
     start = TraceClock::now();
