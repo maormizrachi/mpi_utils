@@ -2,7 +2,11 @@
 #define THREE_PHASES_QUERY_AGENT_HPP
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <mpi_utils/mpi_alltoall.hpp>
 #include <mpi_utils/serialize/Serializer.hpp>
 #include "QueryAgent.hpp"
@@ -82,6 +86,15 @@ QueryBatchInfo<QueryData, AnswerType> ThreePhasesQueryAgent<QueryData, AnswerTyp
             }
         }
     }
+    std::vector<int> expectedReplyPeers;
+    expectedReplyPeers.reserve(static_cast<size_t>(this->size));
+    for(int rank = 0; rank < this->size; ++rank)
+    {
+        if(not toRanks[rank].empty())
+        {
+            expectedReplyPeers.push_back(rank);
+        }
+    }
     auto start = TraceClock::now();
     std::vector<std::vector<SubQuery>> fromRanks = MPI_Exchange_all_to_all_sparse(toRanks, this->comm);
     const double sendExchangeSeconds = secondsSince(start);
@@ -93,12 +106,17 @@ QueryBatchInfo<QueryData, AnswerType> ThreePhasesQueryAgent<QueryData, AnswerTyp
     }
 
     // 2. The queries that came, by rank
+    std::vector<int> replyDestPeers;
     std::vector<std::pair<int, SubQuery>> received;
     for(int rank = 0; rank < this->size; ++rank)
     {
-        for(SubQuery &subQuery : fromRanks[rank])
+        if(not fromRanks[rank].empty())
         {
-            received.emplace_back(rank, std::move(subQuery));
+            replyDestPeers.push_back(rank);
+            for(SubQuery &subQuery : fromRanks[rank])
+            {
+                received.emplace_back(rank, std::move(subQuery));
+            }
         }
     }
     start = TraceClock::now();
@@ -122,7 +140,159 @@ QueryBatchInfo<QueryData, AnswerType> ThreePhasesQueryAgent<QueryData, AnswerTyp
         answersToRanks[received[q].first].emplace_back(received[q].second.parent_id, std::move(values[q]));
     }
     start = TraceClock::now();
-    std::vector<std::vector<SubAnswer>> answersFromRanks = MPI_Exchange_all_to_all_sparse(answersToRanks, this->comm);
+    // Known-peer Phase-3 reply: peers are the exact Phase-1 transpose (expectedReplyPeers <-> replyDestPeers),
+    // avoiding a full comm_size MPI_Alltoall on every query batch while producing bit-identical answersFromRanks.
+    std::vector<std::vector<SubAnswer>> answersFromRanks(this->size);
+    if(not expectedReplyPeers.empty() || not replyDestPeers.empty())
+    {
+        constexpr int PHASE3_COUNT_TAG = 1109;
+        constexpr int PHASE3_PAYLOAD_TAG = 1110;
+        constexpr size_t CHUNK_MAX = static_cast<size_t>(std::numeric_limits<int>::max());
+
+        Serializer sendBuf;
+        std::vector<std::uint64_t> sendByteCounts(replyDestPeers.size(), 0);
+        std::vector<size_t> sendOffsets(replyDestPeers.size(), 0);
+        size_t selfDestIdx = replyDestPeers.size();
+        for(size_t i = 0; i < replyDestPeers.size(); ++i)
+        {
+            const int destRank = replyDestPeers[i];
+            if(destRank == this->rank)
+            {
+                selfDestIdx = i;
+            }
+            sendOffsets[i] = sendBuf.size();
+            if(not answersToRanks[destRank].empty())
+            {
+                sendByteCounts[i] = static_cast<std::uint64_t>(
+                    MPI_insert_sparse_payload<SubAnswer>(sendBuf, answersToRanks[destRank]));
+            }
+        }
+
+        std::vector<std::uint64_t> recvByteCounts(expectedReplyPeers.size(), 0);
+        std::vector<MPI_Request> requests;
+        requests.reserve(expectedReplyPeers.size() + replyDestPeers.size());
+        for(size_t i = 0; i < expectedReplyPeers.size(); ++i)
+        {
+            const int srcRank = expectedReplyPeers[i];
+            if(srcRank == this->rank)
+            {
+                if(selfDestIdx < sendByteCounts.size())
+                {
+                    recvByteCounts[i] = sendByteCounts[selfDestIdx];
+                }
+                continue;
+            }
+            MPI_Request req;
+            MPI_Irecv(&recvByteCounts[i], 1, MPI_UINT64_T, srcRank, PHASE3_COUNT_TAG, this->comm, &req);
+            requests.push_back(req);
+        }
+        const auto destStartIt = std::upper_bound(replyDestPeers.begin(), replyDestPeers.end(), this->rank);
+        const size_t destStartIdx = static_cast<size_t>(destStartIt - replyDestPeers.begin());
+        const size_t destCount = replyDestPeers.size();
+        for(size_t k = 0; k < destCount; ++k)
+        {
+            const size_t i = (destStartIdx + k) % destCount;
+            const int destRank = replyDestPeers[i];
+            if(destRank == this->rank)
+            {
+                continue;
+            }
+            MPI_Request req;
+            MPI_Isend(&sendByteCounts[i], 1, MPI_UINT64_T, destRank, PHASE3_COUNT_TAG, this->comm, &req);
+            requests.push_back(req);
+        }
+        if(not requests.empty())
+        {
+            MPI_Waitall(MPI_serialize_count_to_int(requests.size(), "ThreePhasesQueryAgent::runBatch(counts)"),
+                        requests.data(), MPI_STATUSES_IGNORE);
+        }
+
+        std::vector<size_t> recvOffsets(expectedReplyPeers.size(), 0);
+        size_t totalRecv = 0;
+        for(size_t i = 0; i < expectedReplyPeers.size(); ++i)
+        {
+            recvOffsets[i] = totalRecv;
+            totalRecv += static_cast<size_t>(recvByteCounts[i]);
+        }
+        Serializer recvBuf;
+        if(totalRecv > 0)
+        {
+            recvBuf.resize(totalRecv);
+        }
+
+        requests.clear();
+        char *const recvBase = recvBuf.getData();
+        const char *const sendBase = sendBuf.getData();
+        for(size_t i = 0; i < expectedReplyPeers.size(); ++i)
+        {
+            const size_t rBytes = static_cast<size_t>(recvByteCounts[i]);
+            if(rBytes == 0)
+            {
+                continue;
+            }
+            const int srcRank = expectedReplyPeers[i];
+            if(srcRank == this->rank)
+            {
+                if(selfDestIdx < sendOffsets.size())
+                {
+                    std::memcpy(recvBase + recvOffsets[i], sendBase + sendOffsets[selfDestIdx], rBytes);
+                }
+                continue;
+            }
+            char *const base = recvBase + recvOffsets[i];
+            size_t remaining = rBytes;
+            size_t offset = 0;
+            while(remaining > 0)
+            {
+                const int chunk = static_cast<int>(std::min(remaining, CHUNK_MAX));
+                MPI_Request req;
+                MPI_Irecv(base + offset, chunk, MPI_BYTE, srcRank, PHASE3_PAYLOAD_TAG, this->comm, &req);
+                requests.push_back(req);
+                offset += static_cast<size_t>(chunk);
+                remaining -= static_cast<size_t>(chunk);
+            }
+        }
+        for(size_t k = 0; k < destCount; ++k)
+        {
+            const size_t i = (destStartIdx + k) % destCount;
+            const size_t sBytes = static_cast<size_t>(sendByteCounts[i]);
+            const int destRank = replyDestPeers[i];
+            if(sBytes == 0 || destRank == this->rank)
+            {
+                continue;
+            }
+            const char *const base = sendBase + sendOffsets[i];
+            size_t remaining = sBytes;
+            size_t offset = 0;
+            while(remaining > 0)
+            {
+                const int chunk = static_cast<int>(std::min(remaining, CHUNK_MAX));
+                MPI_Request req;
+                MPI_Isend(base + offset, chunk, MPI_BYTE, destRank, PHASE3_PAYLOAD_TAG, this->comm, &req);
+                requests.push_back(req);
+                offset += static_cast<size_t>(chunk);
+                remaining -= static_cast<size_t>(chunk);
+            }
+        }
+        if(not requests.empty())
+        {
+            MPI_Waitall(MPI_serialize_count_to_int(requests.size(), "ThreePhasesQueryAgent::runBatch(payloads)"),
+                        requests.data(), MPI_STATUSES_IGNORE);
+        }
+
+        for(size_t i = 0; i < expectedReplyPeers.size(); ++i)
+        {
+            const size_t rBytes = static_cast<size_t>(recvByteCounts[i]);
+            if(rBytes == 0)
+            {
+                continue;
+            }
+            const int srcRank = expectedReplyPeers[i];
+            const size_t bytesRead = MPI_extract_sparse_payload(recvBuf, answersFromRanks[srcRank], recvOffsets[i], rBytes);
+            assert(bytesRead == rBytes);
+            (void)bytesRead;
+        }
+    }
     const double answerExchangeSeconds = secondsSince(start);
     batch.communicatingSeconds += answerExchangeSeconds;
     if(Trace != nullptr)
