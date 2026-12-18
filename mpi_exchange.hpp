@@ -55,19 +55,59 @@ inline std::vector<Serializer> exchange_serialized(const std::vector<rank_t> &co
 	int myRank = 0;
 	MPI_Comm_rank(MPI_COMM_WORLD, &myRank);
 
+	bool hasDuplicatePeers = false;
+	bool strictlyIncreasing = true;
+	for(size_t i = 1; i < n; ++i)
+	{
+		if(correspondents[i] == correspondents[i - 1])
+		{
+			hasDuplicatePeers = true;
+			strictlyIncreasing = false;
+			break;
+		}
+		if(correspondents[i] < correspondents[i - 1])
+		{
+			strictlyIncreasing = false;
+		}
+	}
+	if(!strictlyIncreasing && !hasDuplicatePeers)
+	{
+		std::vector<rank_t> sortedPeers(correspondents);
+		std::sort(sortedPeers.begin(), sortedPeers.end());
+		hasDuplicatePeers = (std::adjacent_find(sortedPeers.begin(), sortedPeers.end()) != sortedPeers.end());
+	}
+	// Preserve send/recv FIFO slot order when duplicate peer ranks are present; stagger sends otherwise.
+	const size_t startIdx = hasDuplicatePeers ? size_t(0) : (static_cast<size_t>(myRank) % n);
+
 	// Phase 1: known-peer non-blocking byte-count handshake (distinct tag guarantees back-to-back calls cannot collide
 	// without a global MPI_Barrier, because no peer can start Phase 2 of call k+1 before both peers enter call k+1).
+	constexpr size_t maxIntSize = static_cast<size_t>(std::numeric_limits<int>::max());
 	std::vector<unsigned long long> sendCounts(n, 0);
 	std::vector<unsigned long long> recvCounts(n, 0);
-	std::vector<MPI_Request> requests;
-	requests.reserve(2 * n);
-
+	size_t phase1ReqCount = 0;
 	for(size_t i = 0; i < n; ++i)
 	{
 		sendCounts[i] = static_cast<unsigned long long>(senders[i].size());
 		if(correspondents[i] == myRank)
 		{
 			recvCounts[i] = sendCounts[i];
+		}
+		else
+		{
+			if(phase1ReqCount > maxIntSize - 2)
+			{
+				throw MpiUtilsError("exchange_serialized: Phase 1 request count exceeds MPI int");
+			}
+			phase1ReqCount += 2;
+		}
+	}
+	std::vector<MPI_Request> requests;
+	requests.reserve(phase1ReqCount);
+
+	for(size_t i = 0; i < n; ++i)
+	{
+		if(correspondents[i] == myRank)
+		{
 			continue;
 		}
 		MPI_Request req;
@@ -75,7 +115,6 @@ inline std::vector<Serializer> exchange_serialized(const std::vector<rank_t> &co
 		requests.push_back(req);
 	}
 
-	const size_t startIdx = static_cast<size_t>(myRank) % n;
 	for(size_t k = 0; k < n; ++k)
 	{
 		const size_t i = (startIdx + k) % n;
@@ -90,16 +129,36 @@ inline std::vector<Serializer> exchange_serialized(const std::vector<rank_t> &co
 
 	if(!requests.empty())
 	{
-		if(requests.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
-		{
-			throw MpiUtilsError("exchange_serialized: Phase 1 request count exceeds MPI int");
-		}
 		MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
 	}
 
-	// Phase 2: pre-post all non-zero payload MPI_Irecv directly into final buffers, then MPI_Isend + single MPI_Waitall.
+	// Phase 2: pre-resize all receive buffers and validate/reserve request storage before posting any MPI_Irecv/MPI_Isend,
+	// so allocation or overflow errors cannot leave in-flight MPI requests pointing into destroyed buffers.
 	static constexpr size_t MPI_EXCHANGE_CHUNK = static_cast<size_t>(std::numeric_limits<int>::max());
+	size_t phase2ReqCount = 0;
+	for(size_t i = 0; i < n; ++i)
+	{
+		const size_t rBytes = static_cast<size_t>(recvCounts[i]);
+		if(rBytes > 0)
+		{
+			receivers[i].resize(rBytes);
+		}
+		if(correspondents[i] == myRank)
+		{
+			continue;
+		}
+		const size_t recvChunks = (rBytes == 0) ? size_t(0) : ((rBytes - 1) / MPI_EXCHANGE_CHUNK + 1);
+		const size_t sBytes = static_cast<size_t>(sendCounts[i]);
+		const size_t sendChunks = (sBytes == 0) ? size_t(0) : ((sBytes - 1) / MPI_EXCHANGE_CHUNK + 1);
+		if(recvChunks > maxIntSize - phase2ReqCount || sendChunks > maxIntSize - phase2ReqCount - recvChunks)
+		{
+			throw MpiUtilsError("exchange_serialized: Phase 2 request count exceeds MPI int");
+		}
+		phase2ReqCount += recvChunks + sendChunks;
+	}
+
 	requests.clear();
+	requests.reserve(phase2ReqCount);
 
 	for(size_t i = 0; i < n; ++i)
 	{
@@ -108,7 +167,6 @@ inline std::vector<Serializer> exchange_serialized(const std::vector<rank_t> &co
 		{
 			continue;
 		}
-		receivers[i].resize(rBytes);
 		if(correspondents[i] == myRank)
 		{
 			std::memcpy(receivers[i].getData(), senders[i].getData(), rBytes);
@@ -152,10 +210,6 @@ inline std::vector<Serializer> exchange_serialized(const std::vector<rank_t> &co
 
 	if(!requests.empty())
 	{
-		if(requests.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
-		{
-			throw MpiUtilsError("exchange_serialized: Phase 2 request count exceeds MPI int");
-		}
 		MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
 	}
 

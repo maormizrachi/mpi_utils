@@ -169,8 +169,10 @@ QueryBatchInfo<QueryData, AnswerType> ThreePhasesQueryAgent<QueryData, AnswerTyp
         }
 
         std::vector<std::uint64_t> recvByteCounts(expectedReplyPeers.size(), 0);
+        const size_t countReqCap = expectedReplyPeers.size() + replyDestPeers.size();
+        (void)MPI_serialize_count_to_int(countReqCap, "ThreePhasesQueryAgent::runBatch(counts)");
         std::vector<MPI_Request> requests;
-        requests.reserve(expectedReplyPeers.size() + replyDestPeers.size());
+        requests.reserve(countReqCap);
         for(size_t i = 0; i < expectedReplyPeers.size(); ++i)
         {
             const int srcRank = expectedReplyPeers[i];
@@ -203,7 +205,7 @@ QueryBatchInfo<QueryData, AnswerType> ThreePhasesQueryAgent<QueryData, AnswerTyp
         }
         if(not requests.empty())
         {
-            MPI_Waitall(MPI_serialize_count_to_int(requests.size(), "ThreePhasesQueryAgent::runBatch(counts)"),
+            MPI_Waitall(static_cast<int>(requests.size()),
                         requests.data(), MPI_STATUSES_IGNORE);
         }
 
@@ -220,7 +222,38 @@ QueryBatchInfo<QueryData, AnswerType> ThreePhasesQueryAgent<QueryData, AnswerTyp
             recvBuf.resize(totalRecv);
         }
 
+        size_t payloadReqCount = 0;
+        for(size_t i = 0; i < expectedReplyPeers.size(); ++i)
+        {
+            const size_t rBytes = static_cast<size_t>(recvByteCounts[i]);
+            if(rBytes == 0 || expectedReplyPeers[i] == this->rank)
+            {
+                continue;
+            }
+            const size_t chunks = (rBytes - 1) / CHUNK_MAX + 1;
+            if(chunks > CHUNK_MAX - payloadReqCount)
+            {
+                (void)MPI_serialize_count_to_int(CHUNK_MAX + 1, "ThreePhasesQueryAgent::runBatch(payloads)");
+            }
+            payloadReqCount += chunks;
+        }
+        for(size_t i = 0; i < destCount; ++i)
+        {
+            const size_t sBytes = static_cast<size_t>(sendByteCounts[i]);
+            if(sBytes == 0 || replyDestPeers[i] == this->rank)
+            {
+                continue;
+            }
+            const size_t chunks = (sBytes - 1) / CHUNK_MAX + 1;
+            if(chunks > CHUNK_MAX - payloadReqCount)
+            {
+                (void)MPI_serialize_count_to_int(CHUNK_MAX + 1, "ThreePhasesQueryAgent::runBatch(payloads)");
+            }
+            payloadReqCount += chunks;
+        }
+
         requests.clear();
+        requests.reserve(payloadReqCount);
         char *const recvBase = recvBuf.getData();
         const char *const sendBase = sendBuf.getData();
         for(size_t i = 0; i < expectedReplyPeers.size(); ++i)
@@ -276,7 +309,7 @@ QueryBatchInfo<QueryData, AnswerType> ThreePhasesQueryAgent<QueryData, AnswerTyp
         }
         if(not requests.empty())
         {
-            MPI_Waitall(MPI_serialize_count_to_int(requests.size(), "ThreePhasesQueryAgent::runBatch(payloads)"),
+            MPI_Waitall(static_cast<int>(requests.size()),
                         requests.data(), MPI_STATUSES_IGNORE);
         }
 
